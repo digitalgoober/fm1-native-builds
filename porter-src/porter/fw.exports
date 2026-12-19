@@ -1,0 +1,16 @@
+_fw_name
+_fw_rate
+_fw_save_size
+_fw_save_get
+_fw_save_put
+_fw_save_writes
+_fw_boot
+_fw_render
+_fw_screen
+_fw_buttons
+_fw_keys
+_fw_enc
+_fw_master
+_fw_midi
+_fw_lit
+_fw_test_heavy

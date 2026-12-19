@@ -1,0 +1,76 @@
+# Ports every FM-1 Firmware Hub firmware that has a browser build into an FM-1 Native firmware library
+# for Apple Silicon Macs, checks that each one loads and plays, and publishes them as the
+# "ports-macos-arm64" release, which the plugin's Firmware Hub page downloads from.
+# Each port runs the firmware repo's own build scripts, so this only ever runs on GitHub's runners.
+name: ports-macos
+on:
+  schedule:
+    - cron: "37 5 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  ports:
+    runs-on: macos-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          brew install llvm coreutils libraqm fribidi harfbuzz
+          brew install --cask font-dejavu font-liberation || true
+          python3 -m pip install --break-system-packages -q numpy pillow
+      - name: Hub catalog
+        run: curl -fsSL -A "fm1-native-ports/1.0" https://thefirmwarehub.com/catalog.json -o catalog.json
+      - name: Port everything
+        env:
+          PORT_LIB: "1"
+          # clang is stricter than the handheld's gcc: old-C warnings stay warnings; ELF section names mean
+          # nothing in Mach-O, so section attributes become "used"
+          PORT_CFLAGS: >-
+            -fPIC -arch arm64 -mmacosx-version-min=11.0
+            -Wno-error -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types
+            -Wno-incompatible-function-pointer-types -include ${{ github.workspace }}/porter-src/porter/macho_prelude.h
+          CC: clang
+          LD: ld
+          TIMEOUT: gtimeout
+        run: |
+          export OBJCOPY="$(brew --prefix llvm)/bin/llvm-objcopy"
+          chmod +x porter-src/porter/*
+          porter-src/porter/fm1-port-all catalog.json "$RUNNER_TEMP/src" out -j 3 | tee port-summary.txt
+      - name: Check each one loads and plays
+        run: |
+          clang -O2 -o fw-check porter-src/porter/fw-check.c
+          python3 - <<'PY'
+          import json, subprocess
+          d = json.load(open("out/ports.json"))
+          d0 = dict(d["ports"])
+          keep = {}
+          for i, p in sorted(d["ports"].items()):
+              r = subprocess.run(["gtimeout", "60", "./fw-check", "out/" + p["file"], "2"], capture_output=True, text=True)
+              ok = r.returncode == 0
+              lines = (r.stdout + r.stderr).strip().splitlines()
+              print(("ok   " if ok else "FAIL ") + i + "  " + (lines[-1] if lines else ""))
+              if ok:
+                  keep[i] = p
+          d["ports"] = keep
+          json.dump(d, open("out/ports.json", "w"), indent=1, sort_keys=True)
+          print(f"{len(keep)} firmwares load and play")
+          open("port-summary.txt", "a").write("".join(f"{i}: check failed\n" for i in d0 if i not in keep))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: port-logs
+          path: |
+            port-summary.txt
+            out/logs
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          gh release view ports-macos-arm64 >/dev/null 2>&1 || gh release create ports-macos-arm64 --title "FM-1 firmwares for Mac (Apple Silicon)" --notes "Built nightly from the Firmware Hub. The plugin downloads these itself."
+          files=$(python3 -c 'import json; d=json.load(open("ports.json"))["ports"]; print(" ".join(sorted(set(v["file"] for v in d.values()))))')
+          (cd .. && tar czf out/port-logs.tgz port-summary.txt out/logs)
+          gh release upload ports-macos-arm64 ports.json port-logs.tgz $files --clobber

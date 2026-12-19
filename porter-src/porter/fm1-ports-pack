@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""fm1-ports-pack: one .zip of native ports for the handheld's "Add ports over Wi-Fi".
+
+  fm1-ports-pack PORTS_DIR PACK.zip [ID...]
+
+PORTS_DIR is fm1-port-all's output (ports.json, one file or link per id). With IDs, only those.
+The pack holds ports.json and each id's build (links followed), stored without compression (the builds
+barely compress, and the handheld unpacks faster).
+"""
+import json, os, sys, zipfile
+
+src, dst = sys.argv[1], sys.argv[2]
+want = set(sys.argv[3:])
+ports = json.load(open(os.path.join(src, "ports.json")))["ports"]
+if want:
+    ports = {i: e for i, e in ports.items() if i in want}
+with zipfile.ZipFile(dst + ".part", "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+    for i, e in sorted(ports.items()):
+        z.write(os.path.realpath(os.path.join(src, e["file"])), e["file"])
+    z.writestr("ports.json", json.dumps({"ports": ports}, indent=1, sort_keys=True))
+os.replace(dst + ".part", dst)
+print(f"{dst}: {len(ports)} ports, {os.path.getsize(dst) // 1000000} MB")

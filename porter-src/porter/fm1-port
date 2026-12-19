@@ -1,0 +1,181 @@
+#!/bin/sh
+# fm1-port: makes a native handheld build of one FM-1 firmware from its source repository.
+#
+#   fm1-port REPO OUT [NAME]
+#
+# The firmwares that have a browser emulator (web/emu/build.sh) already compile their whole firmware
+# for a desktop: fm1-port runs that build with a stand-in emcc that compiles for the handheld instead,
+# then links it to fm1-native's runner through the generic adapter. Steps:
+#   1. the generated headers: tools/build.py's generate(), the step every family's build has
+#   2. web/emu/build.sh, with porter/emcc first on PATH  ->  the firmware as one object
+#   3. the profile: which button numbering, MASTER range and sample rate the web build uses
+#   4. runner.c + adapters/generic.c + the object  ->  OUT
+# Environment: CC (the handheld's compiler), PKG_CONFIG (with the handheld's sysroot), LD, OBJCOPY,
+# PYTHON, PORT_CFLAGS (extra, e.g. -mcpu=cortex-a53). Exit 3: this firmware has no web build to port.
+set -e
+here=$(cd "$(dirname "$0")/.." && pwd)
+repo=$(cd "$1" && pwd)
+out=$2
+name=${3:-$(basename "$repo")}
+[ -n "$out" ] || { echo "usage: fm1-port REPO OUT [NAME]" >&2; exit 2; }
+case "$out" in /*) ;; *) out=$(pwd)/$out ;; esac
+CC=${CC:-cc}
+# Mach-O names C symbols with a leading underscore
+sympfx=""; [ "$(uname -s)" = Darwin ] && sympfx=_
+PKG_CONFIG=${PKG_CONFIG:-pkg-config}
+PY=${PYTHON:-python3}
+log() { echo "fm1-port [$name]: $*" >&2; }
+
+cd "$repo"
+web=$(ls web/emu/build.sh 2>/dev/null || true)
+# an app on fm1-base (charlesvestal/fm1-base, usually a submodule): its tools/build.py APP --web makes the emulator
+base=""; app=""
+if [ -z "$web" ]; then
+    for t in $(git ls-files 2>/dev/null | grep '\(^\|/\)fm1\.toml$'; ls fm1.toml */fm1.toml 2>/dev/null); do
+        app=$(dirname "$t"); break
+    done
+    for b in base fm1-base fm1base firmware/fm1-base third_party/fm1-base */base */fm1-base .; do
+        if [ -f "$b/tools/build.py" ] && [ -f "$b/web/emu/emu_web.c" ]; then base=$b; break; fi
+    done
+fi
+# a firmware with the tests/host.c simulator (the dinghy template): built as its run_host.sh builds it,
+# wrapped by adapters/hostc.c
+hostc=""
+if [ -z "$web" ] && [ -z "$base" ] && [ -f tests/host.c ] && grep -q "platform_poll" tests/host.c && grep -q "app_audio" tests/host.c; then
+    hostc=1
+fi
+# else another script of a browser build that calls emcc (web/emu/NAME_build.sh, emu/build.sh, ...)
+if [ -z "$web" ] && [ -z "$hostc" ] && [ -z "$base" ]; then
+    web=$(grep -l "emcc" web/emu/*.sh web/*.sh emu/*.sh emulator/*.sh sim/*.sh tools/build_emu*.sh tools/*emu*.sh 2>/dev/null | head -n 1)
+fi
+# else a Felucca fork without a browser build: upstream Felucca's, borrowed (porter/felucca-borrow)
+borrow=""
+if [ -z "$web" ] && [ -z "$hostc" ] && [ -z "$base" ] && { [ -f firmware/src/felucca.c ] || grep -qs "Felucca" firmware/src/main.c || [ -n "$(git ls-files 'web/emu/*_web.c' 2>/dev/null)" ]; }; then
+    borrow=1
+fi
+[ -n "$web" ] || [ -n "$hostc" ] || [ -n "$borrow" ] || { [ -n "$app" ] && [ -n "$base" ]; } || { log "no web/emu/build.sh, fm1-base app or tests/host.c: no desktop build to port"; exit 3; }
+if [ -n "$hostc" ]; then
+    cap=$(mktemp)
+    for sh in tests/run_host.sh tests/host.sh run_host.sh; do
+        [ -f "$sh" ] || continue
+        mkdir -p build/host
+        CAPTURE_FILE="$cap" PATH="$here/porter/capture:$PATH" CC=cc sh "$sh" >/dev/null 2>&1 || true
+        [ -s "$cap" ] && break
+    done
+    [ -s "$cap" ] || { grep -h "^ \*   cc \|^ \*   \$CC \|^ \*   gcc " tests/host.c | head -n 1 | sed 's/^ \*   [^ ]* //' | tr ' ' '\n' > "$cap"; echo >> "$cap"; }
+    # the last call that compiles a firmware source: its -D, -I, -include and sources (minus the host's own main)
+    args=$("$PY" - "$cap" <<'PYEOF'
+import shlex, sys
+calls, cur = [], []
+for line in open(sys.argv[1]).read().split("\n"):
+    if line == "":
+        if cur: calls.append(cur); cur = []
+    else:
+        cur.append(line)
+if cur: calls.append(cur)
+calls = [c for c in calls if any(a.endswith(".c") for a in c)]
+if not calls: sys.exit(1)
+c = calls[-1]
+keep, srcs, i = [], [], 0
+while i < len(c):
+    a = c[i]
+    if a == "-o": i += 2; continue
+    if a in ("-include", "-I", "-D", "-isystem"): keep += [a, c[i + 1]]; i += 2; continue
+    if a.startswith(("-D", "-I", "-std", "-f", "-isystem")): keep.append(a)
+    elif a.endswith(".c"): srcs.append(a)
+    i += 1
+print(" ".join(shlex.quote(x) for x in keep))
+print(" ".join(shlex.quote(x) for x in srcs))
+PYEOF
+) || { log "could not learn how tests/run_host.sh builds the simulator"; exit 1; }
+    hflags=$(echo "$args" | sed -n 1p)
+    hsrcs=$(echo "$args" | sed -n 2p)
+    # a firmware made from the Dinghy template whose run_host.sh still builds the template: its own app instead
+    case "$hsrcs" in
+        *firmware/src/dinghy.c*)
+            own=$(grep -l '#include "platform.c"' firmware/src/*.c 2>/dev/null | grep -v '/dinghy.c$' | head -n 1)
+            [ -n "$own" ] && hsrcs=$(echo "$hsrcs" | sed "s#firmware/src/dinghy.c#$own#") ;;
+    esac
+    log "host simulator: $hsrcs"
+fi
+
+# 1. generated headers
+mkdir -p build/gen
+if [ -f tools/build.py ] && grep -q "^def generate" tools/build.py; then
+    log "generating tables and fonts"
+    env -u CC -u LD -u OBJCOPY -u CFLAGS "$PY" -c 'import sys; sys.path.insert(0, "tools"); sys.argv = ["build.py"]; import build; build.generate()' >&2
+fi
+
+obj="$out.fw.o"
+# 2. the web build, compiled for the handheld
+log "compiling the firmware with $CC"
+# a build that skips itself when its .wasm is newer than the sources: make the old one look stale
+# (and one of ours, left empty by an earlier port, is taken away: some builds also keep a hash key)
+for w in build/emu/*.wasm; do
+    if [ -f "$w" ] && [ ! -s "$w" ]; then rm -f "$w"; elif [ -f "$w" ]; then touch -t 197001010000 "$w"; fi
+done
+# the build's own helper tools are for this machine: only the stand-in emcc compiles for the handheld
+for w in "$app"/build/emu/*.wasm; do [ -f "$w" ] && rm -f "$w"; done
+rm -f "$obj"
+if [ -n "$borrow" ]; then
+    log "Felucca fork without a browser build: borrowing upstream's"
+    CC="$CC" PORT_CFLAGS="${PORT_CFLAGS:-}" OBJCOPY="${OBJCOPY:-objcopy}" PORT_SYMPFX="$sympfx" "$here/porter/felucca-borrow" "$repo" "$obj" || exit 1
+    set -- true
+elif [ -n "$hostc" ]; then
+    # one translation unit: the prelude, the firmware's main source (which includes tests/host.c), the wrapper
+    main_src=""; others=""
+    eval "set -- $hsrcs"
+    for f in "$@"; do if [ -z "$main_src" ]; then main_src=$f; else others="$others $f"; fi; done
+    hdef=""
+    grep -qw "host_enc" tests/host.c || hdef="$hdef -DHC_NO_ENC"
+    grep -qw "host_rel" tests/host.c || hdef="$hdef -DHC_NO_REL"
+    grep -qw "host_edges" tests/host.c || hdef="$hdef -DHC_NO_EDGES"
+    grep -qw "host_leds" tests/host.c || hdef="$hdef -DHC_NO_LEDS"
+    grep -qw "script_n" tests/host.c || hdef="$hdef -DHC_NO_SCRIPT"
+    grep -qw "end_ms" tests/host.c || hdef="$hdef -DHC_NO_END"
+    grep -q "static uint8_t mq\[" tests/host.c || hdef="$hdef -DHC_NO_MQ"
+    grep -q "host_set\[" tests/host.c && grep -q "host_blob\[" tests/host.c && grep -q "host_slot\[" tests/host.c && hdef="$hdef -DHC_SAVES"
+    # and, after its own, every folder of headers under firmware/ (what its device build adds)
+    hflags="$hflags -Ifirmware/hal -Ifirmware/src -Ifirmware/gen -Ibuild/gen $(find firmware -maxdepth 2 -name '*.h' 2>/dev/null | sed 's#/[^/]*$##' | sort -u | sed 's#^#-I#' | tr '\n' ' ')"
+    eval "\"\$CC\" -O2 -w -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types ${PORT_CFLAGS:-} $hflags $hdef -I\"$repo\" -include \"$here/adapters/hostc_prelude.h\" -DHC_SRC='\"$repo/$main_src\"' -c \"$here/adapters/hostc.c\" -o \"$obj.main.o\"" >&2 || { log "the host simulator did not compile"; exit 1; }
+    objs="$obj.main.o"; n=0
+    for f in $others; do
+        n=$((n + 1))
+        eval "\"\$CC\" -O2 -w ${PORT_CFLAGS:-} $hflags -c \"$f\" -o \"$obj.$n.o\"" >&2 || { log "$f did not compile"; exit 1; }
+        objs="$objs $obj.$n.o"
+    done
+    "${LD:-ld}" -r -o "$obj" $objs
+    set -- true
+elif [ -n "$web" ]; then set -- sh "$web"; else log "fm1-base app in $app"; set -- "$PY" "$base/tools/build.py" "$app" --web; fi
+env -u CC -u LD -u OBJCOPY -u CFLAGS ZIG="$here/porter/zig" PATH="$here/porter:$PATH" PORT_CC="$CC" PORT_OBJ="$obj" PORT_CFLAGS="${PORT_CFLAGS:-}" \
+    PORT_LD="${LD:-ld}" PORT_OBJCOPY="${OBJCOPY:-objcopy}" PORT_SYMPFX="$sympfx" "$@" >&2
+[ -s "$obj" ] || { log "the web build made no object"; exit 1; }
+
+# 3. the profile, from the web build's own source
+src=$(ls web/emu/*_web.c 2>/dev/null | head -n 1); [ -n "$src" ] || src=/dev/null
+prof=""
+if grep -q "web_encoder" "$src" && grep -qi "matrix id" "$src"; then prof="$prof -DPORT_MATRIX"; fi
+if grep "web_master" "$src" | grep -q "4096"; then prof="$prof -DPORT_MASTER_MAX=4096u"; fi
+# the screen's byte order, as the build's own page decodes it: swapped (the panel's order) or as a number
+pages=$(ls web/emu/*.html web/emu/*.js ${base:+$base/web/emu/*.html $base/web/emu/*.js $base/web/fm1panel.js} 2>/dev/null || true)
+if [ -z "$hostc" ] && [ -n "$pages" ] && ! cat $pages | grep -E '<< *8([^0-9]|$)' | grep -qE '>>>? *8([^0-9]|$)'; then
+    prof="$prof -DPORT_FB_NATIVE"
+fi
+log "profile:${prof:- felucca-style}"
+
+# 4. link
+if [ -n "${PORT_LIB:-}" ]; then
+    # a firmware module for the FM-1 Native plugin: the adapter and the firmware as one shared library
+    # that exports only the fw_* interface (fw.h); the plugin loads one private copy per instance
+    "$CC" -O2 -fPIC -I"$here" $prof ${PORT_CFLAGS:-} -c "$here/adapters/generic.c" -o "$out.adapter.o"
+    case "$(uname -s)" in
+        Darwin) "$CC" -dynamiclib ${PORT_CFLAGS:-} -o "$out" "$out.adapter.o" "$obj" -Wl,-exported_symbols_list,"$here/porter/fw.exports" -Wl,-undefined,dynamic_lookup -lm ;;
+        *) "$CC" -shared ${PORT_CFLAGS:-} -o "$out" "$out.adapter.o" "$obj" -Wl,-Bsymbolic -Wl,--version-script="$here/porter/fw.map" -lm ;;
+    esac
+    log "done: $out"
+    exit 0
+fi
+"$CC" -O2 -I"$here" $prof ${PORT_CFLAGS:-} -c "$here/adapters/generic.c" -o "$out.adapter.o"
+"$CC" -O2 ${PORT_CFLAGS:-} $($PKG_CONFIG --cflags sdl2 alsa) -c "$here/runner.c" -o "$out.runner.o"
+"$CC" -o "$out" "$out.runner.o" "$out.adapter.o" "$obj" $($PKG_CONFIG --libs sdl2 alsa) -lpthread -lm
+log "done: $out"

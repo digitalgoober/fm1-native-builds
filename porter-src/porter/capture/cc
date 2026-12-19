@@ -1,0 +1,8 @@
+#!/bin/sh
+# fm1-port: stands in for cc/gcc/clang while a repo's tests/run_host.sh runs, to learn how it builds its
+# host simulator: each call's arguments, one per line, then a blank line, appended to $CAPTURE_FILE.
+# Then it fails, so that the script stops before running anything.
+: "${CAPTURE_FILE:?}"
+for a in "$@"; do printf '%s\n' "$a"; done >> "$CAPTURE_FILE"
+echo >> "$CAPTURE_FILE"
+exit 1

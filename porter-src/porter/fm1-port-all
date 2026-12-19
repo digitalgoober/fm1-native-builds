@@ -1,0 +1,79 @@
+#!/bin/sh
+# fm1-port-all: the ports build service. Ports every Firmware Hub firmware whose source has a browser
+# emulator build, for the handheld, and writes a catalog the handheld's fm1-hub reads over Wi-Fi.
+#
+#   fm1-port-all HUB_CATALOG.json SRC_DIR OUT_DIR [-j N]
+#
+# SRC_DIR keeps a clone per repo (owner_name), updated each run. OUT_DIR gets:
+#   <id>               the native build of each Hub firmware id (ids that share a repo share a build)
+#   ports.json         {"updated", "ports": {id: {file, sha256, size, repo, commit, built}}}
+#   logs/<repo>.log    each port's build log
+# Each build runs the firmware repo's own generators and web build (porter/fm1-port), so run it
+# somewhere disposable (a CI runner or a throwaway machine).
+# Environment: as fm1-port (CC, PKG_CONFIG, LD, OBJCOPY, PORT_CFLAGS for the handheld).
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+cat=$1; src=$2; out=$3; jobs=${5:-4}
+[ -f "$cat" ] && [ -n "$src" ] && [ -n "$out" ] || { echo "usage: fm1-port-all HUB_CATALOG.json SRC_DIR OUT_DIR [-j N]" >&2; exit 2; }
+mkdir -p "$src" "$out/logs" "$out/.repo"
+src=$(cd "$src" && pwd); out=$(cd "$out" && pwd)
+
+# id <TAB> repo, for every firmware the handheld can download
+python3 - "$cat" > "$out/.ids" <<'EOF'
+import json, sys
+for f in json.load(open(sys.argv[1])).get("firmwares", []):
+    if f.get("repo") and f.get("pkg") and "m-vave-fm-1" in (f.get("devices") or ["m-vave-fm-1"]):
+        print(f["id"] + "\t" + f["repo"])
+EOF
+cut -f2 "$out/.ids" | sort -u > "$out/.repos"
+
+one() {
+    repo=$1; d="$src/$(echo "$repo" | tr / _)"; o="$out/.repo/$(echo "$repo" | tr / _)"
+    log="$out/logs/$(echo "$repo" | tr / _).log"
+    if [ -d "$d/.git" ]; then
+        git -C "$d" fetch -q --depth 1 origin HEAD && git -C "$d" reset -q --hard FETCH_HEAD
+    else
+        git clone -q --depth 1 "https://github.com/$repo.git" "$d"
+    fi >"$log" 2>&1 || { echo "$repo: unreachable"; return 0; }
+    git -C "$d" submodule -q update --init --depth 1 >>"$log" 2>&1 || true
+    # fm1-port finds the route itself (a web build, an fm1-base app, the host simulator, a borrowed
+    # Felucca build); exit 3: no desktop build of any kind
+    if ${TIMEOUT:-timeout} 900 "$here/fm1-port" "$d" "$o" "$repo" >>"$log" 2>&1; then rc=0; else rc=$?; fi
+    if [ $rc = 0 ]; then
+        git -C "$d" rev-parse --short HEAD > "$o.commit"
+        echo "$repo: ported"
+    elif [ $rc = 3 ]; then
+        echo "$repo: no desktop build"
+    else
+        echo "$repo: failed (see logs)"
+    fi
+}
+export -f one 2>/dev/null || true
+export here src out
+while read -r repo; do
+    while [ "$(jobs -r | wc -l)" -ge "$jobs" ]; do sleep 1; done
+    one "$repo" &
+done < "$out/.repos"
+wait
+
+# the catalog
+python3 - "$out" <<'EOF'
+import hashlib, json, os, sys, time
+out = sys.argv[1]
+ports = {}
+for line in open(os.path.join(out, ".ids")):
+    i, repo = line.rstrip("\n").split("\t")
+    b = os.path.join(out, ".repo", repo.replace("/", "_"))
+    if not os.path.exists(b) or not os.path.exists(b + ".commit"):
+        continue
+    data = open(b, "rb").read()
+    dst = os.path.join(out, i)
+    open(dst + ".part", "wb").write(data)
+    os.chmod(dst + ".part", 0o755)
+    os.replace(dst + ".part", dst)
+    ports[i] = {"file": i, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "repo": repo,
+                "commit": open(b + ".commit").read().strip(), "built": time.strftime("%Y-%m-%d")}
+json.dump({"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ports": ports},
+          open(os.path.join(out, "ports.json"), "w"), indent=1, sort_keys=True)
+print(f"{len(ports)} firmware ids have a native build")
+EOF

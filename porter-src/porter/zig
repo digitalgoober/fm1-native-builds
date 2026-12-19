@@ -1,0 +1,17 @@
+#!/bin/sh
+# fm1-port's stand-in for zig, for browser builds made with `zig cc -target wasm32-...`: the same
+# sources and flags go to porter/emcc (the handheld's compiler), minus zig's WebAssembly-only flags.
+[ "$1" = "cc" ] || { echo "fm1-port: zig $1 is not supported" >&2; exit 1; }
+shift
+here=$(dirname "$0")
+n=$#; i=0; skip=0
+for a in "$@"; do
+    i=$((i + 1))
+    if [ $skip = 1 ]; then skip=0; [ $i -le $n ] && shift && continue; fi
+    case "$a" in
+        -target) skip=1; shift; continue ;;
+        -mexec-model=*|-nostdlib|-g0|-s|-Wl,*|--export*|-rdynamic) shift; continue ;;
+    esac
+    set -- "$@" "$a"; shift
+done
+exec "$here/emcc" "$@"

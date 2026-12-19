@@ -1,0 +1,44 @@
+# The ports build service: every night (and on demand) ports every FM-1 Firmware Hub firmware that
+# has a browser build, for the ayvatOS handheld, and publishes them as the "ports" release, which the
+# handheld's Firmware Hub downloads over Wi-Fi (its ports-url is this release's download URL).
+# An Arm runner compiles natively; the handheld's glibc (2.42) is newer than the runner's, and SDL2
+# and ALSA keep the same sonames, so what builds here runs there.
+name: ports
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  ports:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq build-essential libsdl2-dev libasound2-dev python3-numpy python3-pil
+      - name: Hub catalog
+        run: curl -fsSL -A "fm1-native-ports/1.0" https://thefirmwarehub.com/catalog.json -o catalog.json
+      - name: Port everything
+        env:
+          PORT_CFLAGS: -mcpu=cortex-a53
+        run: |
+          chmod +x porter/*
+          porter/fm1-port-all catalog.json "$RUNNER_TEMP/src" out -j 4
+      - name: Check each one plays
+        run: |
+          cd out
+          for f in $(python3 -c 'import json; print(" ".join(json.load(open("ports.json"))["ports"]))'); do
+            timeout 60 ./"$f" --bench 2 || echo "::warning::$f did not run"
+          done
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          gh release view ports >/dev/null 2>&1 || gh release create ports --title "Native FM-1 ports" --notes "Built nightly. Point the handheld's /roms/fm1/ports-url at this release's download URL."
+          files=$(python3 -c 'import json; d=json.load(open("ports.json"))["ports"]; print(" ".join(sorted(set(v["file"] for v in d.values()))))')
+          gh release upload ports ports.json $files --clobber

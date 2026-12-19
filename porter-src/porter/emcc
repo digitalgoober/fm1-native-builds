@@ -1,0 +1,60 @@
+#!/bin/sh
+# fm1-port's stand-in for Emscripten's emcc: a firmware's web/emu/build.sh calls it to make the
+# browser emulator's .wasm; this compiles the same sources, with the same flags, for the handheld
+# ($PORT_CC) instead, and leaves one relocatable object at $PORT_OBJ. Emscripten-only flags (-s...,
+# --no-entry, -o *.wasm) are dropped. Both ways a build calls emcc work:
+#   emcc FLAGS a.c b.c -o x.wasm         compile and "link": the object at $PORT_OBJ
+#   emcc FLAGS -c a.c -o a.o             compile only (for the handheld); then emcc a.o b.o -o x.wasm
+[ "$1" = "--version" ] && { echo "emcc (fm1-port stand-in) 3.1.0"; exit 0; }
+: "${PORT_CC:?}" "${PORT_OBJ:?}"
+q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
+flags=""
+srcs=""
+objs=""
+out=""
+conly=0
+skip=""
+for a in "$@"; do
+    if [ "$skip" = o ]; then out=$a; skip=""; continue; fi
+    if [ "$skip" = 1 ]; then skip=""; continue; fi
+    case "$a" in
+        -o) skip=o ;;
+        -c) conly=1 ;;
+        -s|--pre-js|--post-js|--js-library|--embed-file|--preload-file|--shell-file) skip=1 ;;
+        -I*wasi*|-isystem*wasi*) ;;           # stub headers for WebAssembly's libc: the handheld has a real one
+        -s*|--no-entry|-Wl,--export*|-mbulk-memory|-msimd128|-msse*|-matomics|-mnontrapping-fptoint|-flto|--closure*) ;;
+        *.c|*.cc|*.cpp) srcs="$srcs $(q "$a")" ;;
+        *.o|*.a) objs="$objs $(q "$a")" ;;
+        *) flags="$flags $(q "$a")" ;;
+    esac
+done
+if [ $conly = 1 ]; then                       # compile only: the .o the build asked for
+    eval "set -- $srcs"
+    [ $# = 1 ] || [ -z "$out" ] || { echo "fm1-port: -c -o with $# sources" >&2; exit 1; }
+    for f in "$@"; do
+        o=${out:-$(basename "${f%.*}").o}
+        eval "\"\$PORT_CC\" $PORT_CFLAGS $flags -fPIC -c \"\$f\" -o \"\$o\"" || { echo "fm1-port: $f did not compile" >&2; exit 1; }
+    done
+    exit 0
+fi
+# a build that makes several emulators (variants for other boards): the first is the FM-1's
+if [ -s "$PORT_OBJ" ]; then
+    case "$out" in *.wasm|*.js|*.mjs|*.html) : > "$out" 2>/dev/null ;; esac
+    exit 0
+fi
+work=$(mktemp -d "${TMPDIR:-/tmp}/fm1port.XXXXXX") || exit 1
+n=0
+eval "set -- $srcs"
+for f in "$@"; do
+    n=$((n + 1))
+    eval "\"\$PORT_CC\" $PORT_CFLAGS $flags -fPIC -c \"\$f\" -o \"$work/$n.o\"" || { echo "fm1-port: $f did not compile" >&2; exit 1; }
+    objs="$objs $(q "$work/$n.o")"
+done
+[ -n "$objs" ] || { echo "fm1-port: nothing to build in the emcc call" >&2; exit 1; }
+eval "\"\${PORT_LD:-ld}\" -r -o \"$work/all.o\" $objs" || exit 1
+# the firmware's own main (its host simulator's) would clash with the runner's
+"${PORT_OBJCOPY:-objcopy}" --redefine-sym "${PORT_SYMPFX:-}main=${PORT_SYMPFX:-}fw_host_main" "$work/all.o" "$PORT_OBJ" || exit 1
+echo "fm1-port: $n source(s) and the build's objects -> $PORT_OBJ" >&2
+# the build script may go on to copy its page around: give it a stand-in output so that it can
+case "$out" in *.wasm|*.js|*.mjs|*.html) : > "$out" 2>/dev/null ;; esac
+exit 0

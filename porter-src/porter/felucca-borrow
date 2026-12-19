@@ -1,0 +1,57 @@
+#!/bin/sh
+# fm1-port's route for a Felucca fork that has no browser build of its own: Felucca's
+# web/emu/felucca_web.c (and tests/hostsim.c, if the fork has none) from upstream, the newest version
+# first, back through the versions until one compiles against the fork's sources. The browser build
+# only stands in for the hardware, so the fork's own firmware is what runs.
+#
+#   felucca-borrow FORK_DIR OBJ        (env: CC, PORT_CFLAGS, FELUCCA_UP: a clone of hugelton/Felucca)
+set -e
+fork=$1; obj=$2
+up=${FELUCCA_UP:-/tmp/felucca-up}
+[ -d "$up/.git" ] || git clone -q --filter=blob:none https://github.com/hugelton/Felucca.git "$up"
+cd "$fork"
+git ls-files --error-unmatch tests/hostsim.c >/dev/null 2>&1 || rm -f tests/hostsim.c   # an earlier borrow's
+had_sim=0; [ -f tests/hostsim.c ] && had_sim=1
+mkdir -p web/emu tests
+inc="-Ibuild/gen -Ifirmware/src -Ifirmware/hal -Ifirmware/bsp/chip -Ifirmware/bsp/boards/fm1 -Ifirmware/gen -I. $(find firmware -maxdepth 3 -name '*.h' 2>/dev/null | sed 's#/[^/]*$##' | sort -u | sed 's#^#-I#' | tr '\n' ' ')"
+tried=0
+# the fork's own browser-build source, when it has one and only lacks the script that builds it
+own=$(git ls-files 'web/emu/*_web.c' 2>/dev/null | head -n 1)
+git ls-files --error-unmatch web/emu/felucca_web.c >/dev/null 2>&1 || rm -f web/emu/felucca_web.c   # an earlier borrow's
+if [ -n "$own" ]; then
+    tried=1
+    if "$CC" -O2 -ffp-contract=off -std=gnu99 -w ${PORT_CFLAGS:-} $inc -fPIC -c "$own" -o "$obj.try.o" 2>"$obj.try.log"; then
+        echo "felucca-borrow: the fork's own $own builds" >&2
+        "${OBJCOPY:-objcopy}" --redefine-sym "${PORT_SYMPFX:-}main=${PORT_SYMPFX:-}fw_host_main" "$obj.try.o" "$obj"
+        exit 0
+    fi
+    echo "felucca-borrow: the fork's own $own does not build: $(grep -m1 error "$obj.try.log")" >&2
+fi
+for c in $(git -C "$up" log --format=%h -n 25 -- web/emu/felucca_web.c tests/hostsim.c); do
+    rm -f "$obj.try.o"
+    git -C "$up" show "$c:web/emu/felucca_web.c" > web/emu/felucca_web.c 2>/dev/null || continue
+    [ $had_sim = 1 ] || git -C "$up" show "$c:tests/hostsim.c" > tests/hostsim.c 2>/dev/null || continue
+    tried=$((tried + 1))
+    # a source file this fork never had (it forked before it was written): its include goes, a few times over
+    k=0
+    while [ $k -lt 8 ]; do
+        "$CC" -O2 -ffp-contract=off -std=gnu99 -w ${PORT_CFLAGS:-} $inc -fPIC -c web/emu/felucca_web.c -o "$obj.try.o" 2>"$obj.try.log" && break
+        miss=$(sed -n 's/.*fatal error: \(.*\.c\): No such file.*/\1/p' "$obj.try.log" | head -n 1)
+        [ -n "$miss" ] || break
+        f=$(basename "$miss")
+        for src in web/emu/felucca_web.c tests/hostsim.c; do
+            [ $had_sim = 1 ] && [ "$src" = tests/hostsim.c ] && continue
+            sed "/#include \".*\/$f\"/d" "$src" > "$src.tmp" && mv "$src.tmp" "$src"
+        done
+        k=$((k + 1))
+    done
+    if [ -s "$obj.try.o" ] && ! grep -q "error" "$obj.try.log"; then
+        echo "felucca-borrow: Felucca $c's browser build fits" >&2
+        objcopy_=${OBJCOPY:-objcopy}
+        "$objcopy_" --redefine-sym "${PORT_SYMPFX:-}main=${PORT_SYMPFX:-}fw_host_main" "$obj.try.o" "$obj"
+        exit 0
+    fi
+done
+echo "felucca-borrow: none of $tried Felucca versions compiled against this fork; the last error:" >&2
+grep -m 3 "error" "$obj.try.log" >&2 || true
+exit 1

@@ -1,0 +1,18 @@
+{ global:
+  fw_name;
+  fw_rate;
+  fw_save_size;
+  fw_save_get;
+  fw_save_put;
+  fw_save_writes;
+  fw_boot;
+  fw_render;
+  fw_screen;
+  fw_buttons;
+  fw_keys;
+  fw_enc;
+  fw_master;
+  fw_midi;
+  fw_lit;
+  fw_test_heavy;
+local: *; };
