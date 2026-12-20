@@ -1,0 +1,5 @@
+#!/bin/sh
+# fm1-port's stand-in for Emscripten's em++: the same as the emcc stand-in, but compiling with the
+# C++ compiler ($PORT_CXX), so that C++ firmwares build too
+[ "$1" = "--version" ] && { echo "em++ (fm1-port stand-in) 3.1.0"; exit 0; }
+PORT_CC="${PORT_CXX:-c++}" exec "$(dirname "$0")/emcc" "$@"

@@ -46,7 +46,7 @@ if [ -z "$web" ] && [ -z "$base" ] && [ -f tests/host.c ] && grep -q "platform_p
 fi
 # else another script of a browser build that calls emcc (web/emu/NAME_build.sh, emu/build.sh, ...)
 if [ -z "$web" ] && [ -z "$hostc" ] && [ -z "$base" ]; then
-    web=$(grep -l "emcc" web/emu/*.sh web/*.sh emu/*.sh emulator/*.sh sim/*.sh tools/build_emu*.sh tools/*emu*.sh 2>/dev/null | head -n 1)
+    web=$(grep -lE "emcc|em\+\+" web/emu/*.sh web/*.sh emu/*.sh emulator/*.sh sim/*.sh tools/build_emu*.sh tools/*emu*.sh 2>/dev/null | head -n 1)
 fi
 # else a Felucca fork without a browser build: upstream Felucca's, borrowed (porter/felucca-borrow)
 borrow=""
@@ -147,7 +147,7 @@ elif [ -n "$hostc" ]; then
     "${LD:-ld}" -r -o "$obj" $objs
     set -- true
 elif [ -n "$web" ]; then set -- sh "$web"; else log "fm1-base app in $app"; set -- "$PY" "$base/tools/build.py" "$app" --web; fi
-env -u CC -u LD -u OBJCOPY -u CFLAGS ZIG="$here/porter/zig" PATH="$here/porter:$PATH" PORT_CC="$CC" PORT_OBJ="$obj" PORT_CFLAGS="${PORT_CFLAGS:-}" \
+env -u CC -u LD -u OBJCOPY -u CFLAGS ZIG="$here/porter/zig" PATH="$here/porter:$PATH" PORT_CC="$CC" PORT_CXX="${CXX:-c++}" PORT_OBJ="$obj" PORT_CFLAGS="${PORT_CFLAGS:-}" \
     PORT_LD="${LD:-ld}" PORT_OBJCOPY="${OBJCOPY:-objcopy}" PORT_SYMPFX="$sympfx" "$@" >&2
 [ -s "$obj" ] || { log "the web build made no object"; exit 1; }
 
@@ -169,8 +169,8 @@ if [ -n "${PORT_LIB:-}" ]; then
     # that exports only the fw_* interface (fw.h); the plugin loads one private copy per instance
     "$CC" -O2 -fPIC -I"$here" $prof ${PORT_CFLAGS:-} -c "$here/adapters/generic.c" -o "$out.adapter.o"
     case "$(uname -s)" in
-        Darwin) "$CC" -dynamiclib ${PORT_CFLAGS:-} -o "$out" "$out.adapter.o" "$obj" -Wl,-exported_symbols_list,"$here/porter/fw.exports" -Wl,-undefined,dynamic_lookup -lm ;;
-        *) "$CC" -shared ${PORT_CFLAGS:-} -o "$out" "$out.adapter.o" "$obj" -Wl,-Bsymbolic -Wl,--version-script="$here/porter/fw.map" -lm ;;
+        Darwin) "$CC" -dynamiclib ${PORT_CFLAGS:-} -o "$out" "$out.adapter.o" "$obj" -Wl,-exported_symbols_list,"$here/porter/fw.exports" -Wl,-undefined,dynamic_lookup -lm -lc++ ;;
+        *) "$CC" -shared ${PORT_CFLAGS:-} -o "$out" "$out.adapter.o" "$obj" -Wl,-Bsymbolic -Wl,--version-script="$here/porter/fw.map" -lm -lstdc++ ;;
     esac
     log "done: $out"
     exit 0

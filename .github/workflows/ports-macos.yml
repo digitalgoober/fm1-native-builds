@@ -19,7 +19,7 @@ jobs:
         run: |
           brew install llvm coreutils libraqm fribidi harfbuzz
           brew install --cask font-dejavu font-liberation || true
-          python3 -m pip install --break-system-packages -q numpy pillow
+          python3 -m pip install --break-system-packages -q numpy pillow fonttools scipy
       - name: Hub catalog
         run: curl -fsSL -A "fm1-native-ports/1.0" https://thefirmwarehub.com/catalog.json -o catalog.json
       - name: Port everything
@@ -32,6 +32,7 @@ jobs:
             -Wno-error -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types
             -Wno-incompatible-function-pointer-types -include ${{ github.workspace }}/porter-src/porter/macho_prelude.h
           CC: clang
+          CXX: clang++
           LD: ld
           TIMEOUT: gtimeout
         run: |
